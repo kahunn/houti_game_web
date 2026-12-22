@@ -255,10 +255,22 @@ window.hgStatus = "loading"; window.hgSaveText = ""; window.hgAnswer = ""; windo
 (function(){
   const KEY = "houti_save_v1";
   let docRef = null, pending = null, writing = false, lastWrite = 0, timer = null;
+  window.hgLastSave = 0; window.hgSaveError = ""; window.hgStorage = "";
   const wait = (ms) => new Promise(r => setTimeout(() => r(null), ms));
   const localGet = () => { try { const v = localStorage.getItem(KEY); return v ? JSON.parse(v) : null; } catch (e) { return null; } };
-  const localSet = (o) => { try { localStorage.setItem(KEY, JSON.stringify(o)); } catch (e) {} };
+  const localSet = (o) => { try { localStorage.setItem(KEY, JSON.stringify(o)); return true; } catch (e) { window.hgSaveError = "localStorage: " + e; return false; } };
+  // IndexedDB（localStorageと別の場所にも保存しておく）
+  let idb = null;
+  const idbOpen = () => new Promise((res) => { try { const r = indexedDB.open("houti_game", 1);
+      r.onupgradeneeded = () => r.result.createObjectStore("kv"); r.onsuccess = () => res(r.result); r.onerror = () => res(null);
+    } catch (e) { res(null); } });
+  const idbGet = () => new Promise((res) => { if (!idb) return res(null); try { const q = idb.transaction("kv").objectStore("kv").get(KEY);
+      q.onsuccess = () => res(q.result || null); q.onerror = () => res(null); } catch (e) { res(null); } });
+  const idbSet = (o) => { if (!idb) return; try { idb.transaction("kv", "readwrite").objectStore("kv").put(o, KEY); } catch (e) { window.hgSaveError = "IndexedDB: " + e; } };
   async function init(){
+    try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {}
+    idb = await Promise.race([idbOpen(), wait(4000)]);
+    const fromIdb = await Promise.race([idbGet(), wait(4000)]);
     let remote = null;
     try {
       if (window.claude && window.claude.use) {
@@ -273,10 +285,10 @@ window.hgStatus = "loading"; window.hgSaveText = ""; window.hgAnswer = ""; windo
       }
     } catch (e) { console.warn("hg db", e); }
     let best = null;
-    for (const c of [localGet(), remote]) if (c && c.text && (!best || (c.t || 0) > (best.t || 0))) best = c;
+    for (const c of [localGet(), fromIdb, remote]) if (c && c.text && (!best || (c.t || 0) > (best.t || 0))) best = c;
     window.hgSaveText = best ? best.text : "";
+    window.hgStorage = (idb ? "この端末（2か所）" : "この端末") + (docRef ? "＋Claude" : "");
     window.hgStatus = "ready";
-    const s = document.getElementById("hg-status"); if (s) s.textContent = docRef ? "セーブ：Claudeに保存" : "セーブ：この端末に保存";
   }
   async function flush(){
     if (writing || !pending || !docRef) return;
@@ -286,7 +298,44 @@ window.hgStatus = "loading"; window.hgSaveText = ""; window.hgAnswer = ""; windo
     try { await docRef.set(o); } catch (e) { console.warn("hg db write", e); }
     writing = false; if (pending) flush();
   }
-  window.hgStore = function(text){ const o = {t: Date.now(), text: String(text)}; localSet(o); pending = o; flush(); };
+  window.hgStore = function(text){
+    const o = {t: Date.now(), text: String(text)};
+    const ok = localSet(o); idbSet(o);
+    if (ok || idb) { window.hgLastSave = o.t; if (ok) window.hgSaveError = ""; }
+    pending = o; flush();
+  };
+  // バックアップ：セーブを文字のコードで書き出す／読み込む
+  function overlay(title, note){
+    let box = document.getElementById("hg-ask"); if (box) box.remove();
+    box = document.createElement("div"); box.id = "hg-ask";
+    box.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;z-index:99999";
+    const p = document.createElement("div");
+    p.style.cssText = "background:#262a38;color:#e6e8f0;border:1px solid #9aa0c8;border-radius:12px;padding:16px;width:min(640px,92vw);font:15px sans-serif";
+    const h = document.createElement("div"); h.textContent = title; h.style.cssText = "font-weight:bold;margin-bottom:6px";
+    const n = document.createElement("div"); n.textContent = note; n.style.cssText = "font-size:13px;color:#aab;margin-bottom:8px";
+    const ta = document.createElement("textarea"); ta.style.cssText = "width:100%;box-sizing:border-box;height:30vh;font-size:16px;border-radius:8px;border:1px solid #6a7090;background:#1a1d28;color:#fff;padding:8px";
+    const row = document.createElement("div"); row.style.cssText = "display:flex;gap:10px;justify-content:flex-end;margin-top:10px;flex-wrap:wrap";
+    p.append(h, n, ta, row); box.append(p); document.body.append(box);
+    const mk = (label, color, fn) => { const b = document.createElement("button"); b.textContent = label;
+      b.style.cssText = "font-size:16px;padding:10px 16px;border-radius:8px;border:0;color:#fff;background:" + color; b.onclick = fn; row.append(b); return b; };
+    return {box, ta, mk};
+  }
+  window.hgShowExport = function(code){
+    const o = overlay("セーブのバックアップ", "下のコードをコピーして、メモ帳アプリなどに保存してください。「バックアップから読み込む」で元に戻せます。");
+    o.ta.value = String(code); o.ta.readOnly = true;
+    const cp = o.mk("コピー", "#3c7a50", async () => {
+      try { await navigator.clipboard.writeText(o.ta.value); cp.textContent = "コピーしました"; }
+      catch (e) { o.ta.select(); try { document.execCommand("copy"); cp.textContent = "コピーしました"; } catch (e2) { cp.textContent = "長押しでコピーしてください"; } }
+    });
+    o.mk("閉じる", "#4a4f66", () => o.box.remove());
+  };
+  window.hgAskImport = function(){
+    window.hgAnswerReady = "0";
+    const o = overlay("バックアップから読み込む", "書き出したコードを貼り付けて「読み込む」を押してください。今の進み具合は上書きされます。");
+    o.mk("キャンセル", "#4a4f66", () => { window.hgAnswer = "\u0000"; window.hgAnswerReady = "1"; o.box.remove(); });
+    o.mk("読み込む", "#3c7a50", () => { window.hgAnswer = o.ta.value.trim(); window.hgAnswerReady = "1"; o.box.remove(); });
+    setTimeout(() => o.ta.focus(), 50);
+  };
   // 3) 文字入力（キャラ名・セット名）：画面の上に入力欄を出す
   window.hgAsk = function(title, initial){
     let box = document.getElementById("hg-ask");
